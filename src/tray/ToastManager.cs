@@ -62,6 +62,8 @@ namespace QQToastTray
         private readonly object _tokenLock = new object();
         private readonly HashSet<string> _processedTokenSet = new HashSet<string>();
         private readonly Queue<string> _processedTokenOrder = new Queue<string>();
+        private string _lastReplyDedupKey = "";
+        private DateTime _lastReplyDedupAt = DateTime.MinValue;
 
         private string _activeBannerSessionKey = null;
         private string _activeBannerImagePath = null;
@@ -740,11 +742,8 @@ namespace QQToastTray
                 }
 
                 string shortPeer = conv.PeerName ?? "";
-                if (shortPeer.Length > 10) shortPeer = shortPeer.Substring(0, 9) + "…";
-                bool ctrlEnterMode = string.Equals(_config.EnterSendMode, "CtrlEnter", StringComparison.OrdinalIgnoreCase);
-                string placeholder = ctrlEnterMode
-                    ? ("回复 " + shortPeer + " (Ctrl+Enter发送 / Enter换行)")
-                    : ("回复 " + shortPeer + " (Enter发送 / Shift+Enter换行)");
+                if (shortPeer.Length > 14) shortPeer = shortPeer.Substring(0, 13) + "…";
+                string placeholder = "回复 " + shortPeer + "...";
 
                 string token = Guid.NewGuid().ToString("N").Substring(0, 8);
                 string launchArgs = "action=toastClick&token=" + token + "&chatType=" + conv.ChatType + "&peerUid=" + Uri.EscapeDataString(conv.PeerUid ?? "");
@@ -971,6 +970,7 @@ namespace QQToastTray
 
                 if (isToastClick)
                 {
+                    _logger.Write("Captured toast click via " + source + " (chatType=" + chatType + ")");
                     if (_telemetry.IsConnected)
                     {
                         try { NativeMethods.AllowSetForegroundWindow(-1); } catch { }
@@ -1013,6 +1013,20 @@ namespace QQToastTray
                         }
                     });
                     return;
+                }
+
+                // Extra guard against accidental duplicate reply dispatch within 1.5s
+                string replyDedupKey = sessionKey + "\n" + replyText;
+                lock (_tokenLock)
+                {
+                    if (string.Equals(_lastReplyDedupKey, replyDedupKey, StringComparison.Ordinal) &&
+                        (DateTime.UtcNow - _lastReplyDedupAt).TotalMilliseconds < 1500)
+                    {
+                        _logger.Write("Skipped duplicate quick reply within 1.5s via " + source);
+                        return;
+                    }
+                    _lastReplyDedupKey = replyDedupKey;
+                    _lastReplyDedupAt = DateTime.UtcNow;
                 }
 
                 _logger.Write("Captured quick reply via " + source + " (chatType=" + chatType + ", len=" + replyText.Length + ")");

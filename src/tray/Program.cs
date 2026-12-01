@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Reflection;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -8,6 +10,61 @@ namespace QQToastTray
     static class Program
     {
         private static Mutex _mutex;
+
+        private static bool IsProcessElevated()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    WindowsPrincipal principal = new WindowsPrincipal(id);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Launches a process at standard (Medium) user integrity via Explorer's desktop shell,
+        // because Windows 11 Toast COM activation (ShellExperienceHost) is blocked by UIPI when
+        // QQToastTray runs elevated (High integrity).
+        private static bool TryLaunchDeElevated(string fileName, string arguments, string workingDir)
+        {
+            try
+            {
+                Type swType = Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"));
+                object sw = Activator.CreateInstance(swType);
+                object[] findArgs = new object[] { Type.Missing, Type.Missing, 8, 0, 1 };
+                ParameterModifier pm = new ParameterModifier(5);
+                pm[3] = true;
+                object browser = swType.InvokeMember(
+                    "FindWindowSW",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    sw,
+                    findArgs,
+                    new ParameterModifier[] { pm },
+                    null,
+                    null);
+                if (browser == null) return false;
+
+                object doc = browser.GetType().InvokeMember("Document", BindingFlags.GetProperty, null, browser, null);
+                object app = doc.GetType().InvokeMember("Application", BindingFlags.GetProperty, null, doc, null);
+                app.GetType().InvokeMember(
+                    "ShellExecute",
+                    BindingFlags.InvokeMethod,
+                    null,
+                    app,
+                    new object[] { fileName, arguments ?? "", workingDir ?? "", "open", 1 });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         private static bool HasArg(string[] args, string keyword)
         {
@@ -77,6 +134,18 @@ namespace QQToastTray
             if (HasArg(args, "-ToastActivated") && File.Exists(exitFlagPath))
             {
                 return 0;
+            }
+
+            // Never run the resident tray process elevated: Windows 11 Toast COM callbacks
+            // (reply & click-to-open) fail across UIPI when QQToastTray is High Integrity.
+            if (!HasArg(args, "--from-elevated") && IsProcessElevated())
+            {
+                var elevLog = new RotatingLogger(Path.Combine(baseDir, "tray-debug.log"));
+                elevLog.Write("Detected elevated launch; re-launching de-elevated via Explorer for Win11 Toast COM compatibility.");
+                if (TryLaunchDeElevated(Application.ExecutablePath, "--from-elevated", baseDir))
+                {
+                    return 0;
+                }
             }
 
             bool createdNew;

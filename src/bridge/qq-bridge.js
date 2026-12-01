@@ -36,7 +36,7 @@
     const path = require('path');
     const Module = require('module');
 
-    const BRIDGE_VERSION = '9';
+    const BRIDGE_VERSION = '10';
     const DEFAULT_PORT = 39876;
     const LOG_FILE = path.join(__dirname, 'bridge-debug.log');
     const LOG_BACKUP_FILE = path.join(__dirname, 'bridge-debug.log.1');
@@ -170,6 +170,10 @@
     let selfUin = '';
 
     const seenMsgIds = new Set();
+    const inFlightMsgIds = new Set();
+    const processedCmdIds = new Set();
+    const lastKernelNotifyAtByPeer = new Map();
+    const inFlightNotifyPeers = new Map();
     const contactNameCache = new Map();
     const peerUinCache = new Map();
     const avatarPathCache = new Map();
@@ -211,6 +215,9 @@
           }),
           timeout: 2000
         }, (res) => {
+          if (res && res.statusCode === 200) {
+            lastTrayAliveMs = Date.now();
+          }
           res.resume();
         });
         req.on('error', () => {});
@@ -644,6 +651,10 @@
             setBounded(contactNameCache, msg.senderUid, msg.sendRemarkName || msg.sendNickName, 2000);
           }
 
+          // Atomic pre-await dedup: prevent concurrent Kernel.onRecvMsg + IPC:onRecvActiveMsg
+          // from racing through async DND / image awaits and emitting duplicate notifications.
+          if (seenMsgIds.has(msgIdStr) || inFlightMsgIds.has(msgIdStr)) continue;
+
           // Accurate DND filtering that works EVEN WHEN the QQ chat window is NOT opened:
           //  - Known muted (`dndPeerMap === true`): skip unless @me / reply-to-me.
           //  - Known non-muted (`dndPeerMap === false`): ALWAYS notify, even on `Kernel.onRecvMsg`!
@@ -666,124 +677,135 @@
             }
           }
 
-          if (seenMsgIds.has(msgIdStr)) continue;
+          if (seenMsgIds.has(msgIdStr) || inFlightMsgIds.has(msgIdStr)) continue;
+          inFlightMsgIds.add(msgIdStr);
           seenMsgIds.add(msgIdStr);
           if (seenMsgIds.size > 500) {
             const first = seenMsgIds.values().next().value;
             seenMsgIds.delete(first);
           }
 
-          lastMsgMeta = { peerUid: peerUid, peerName: String(msg.peerName || ''), at: Date.now() };
-          associateNativeNotifications(peerUid, lastMsgMeta.peerName, lastMsgMeta.at);
-
-          const { senderName, peerName } = await resolveContactName(chatType, peerUid, String(msg.senderUid || ''), msg);
-          lastMsgMeta = { peerUid: peerUid, peerName: peerName || lastMsgMeta.peerName, at: Date.now() };
-          associateNativeNotifications(peerUid, lastMsgMeta.peerName, lastMsgMeta.at);
-
-          let avatarPath = avatarPathCache.get(peerUid) || '';
+          inFlightNotifyPeers.set(peerUid, (inFlightNotifyPeers.get(peerUid) || 0) + 1);
           try {
-            if (!avatarPath && avatarServiceInstance) {
-              if (chatType === 2 && typeof avatarServiceInstance.getGroupAvatarPath === 'function') {
-                avatarPath = avatarServiceInstance.getGroupAvatarPath(peerUid, 0) || '';
-              } else if (typeof avatarServiceInstance.getAvatarPath === 'function') {
-                const targetUid = chatType === 1 ? (msg.senderUid || peerUid) : peerUid;
-                avatarPath = avatarServiceInstance.getAvatarPath(targetUid, 0, false) || '';
-              }
-              if (avatarPath) setBounded(avatarPathCache, peerUid, avatarPath, 2000);
-            }
-          } catch (e) {}
+            lastMsgMeta = { peerUid: peerUid, peerName: String(msg.peerName || ''), at: Date.now() };
+            associateNativeNotifications(peerUid, lastMsgMeta.peerName, lastMsgMeta.at);
 
-          let imagePath = '';
-          let hasPicElement = false;
-          let pendingPicEl = null;
-          if (Array.isArray(msg.elements)) {
-            for (const el of msg.elements) {
-              if (el && el.picElement) {
-                hasPicElement = true;
-                imagePath = await extractImagePath(el.picElement, msg, el);
-                if (imagePath) {
-                  break;
-                } else {
-                  pendingPicEl = el;
+            const { senderName, peerName } = await resolveContactName(chatType, peerUid, String(msg.senderUid || ''), msg);
+            lastMsgMeta = { peerUid: peerUid, peerName: peerName || lastMsgMeta.peerName, at: Date.now() };
+            associateNativeNotifications(peerUid, lastMsgMeta.peerName, lastMsgMeta.at);
+
+            let avatarPath = avatarPathCache.get(peerUid) || '';
+            try {
+              if (!avatarPath && avatarServiceInstance) {
+                if (chatType === 2 && typeof avatarServiceInstance.getGroupAvatarPath === 'function') {
+                  avatarPath = avatarServiceInstance.getGroupAvatarPath(peerUid, 0) || '';
+                } else if (typeof avatarServiceInstance.getAvatarPath === 'function') {
+                  const targetUid = chatType === 1 ? (msg.senderUid || peerUid) : peerUid;
+                  avatarPath = avatarServiceInstance.getAvatarPath(targetUid, 0, false) || '';
+                }
+                if (avatarPath) setBounded(avatarPathCache, peerUid, avatarPath, 2000);
+              }
+            } catch (e) {}
+
+            let imagePath = '';
+            let hasPicElement = false;
+            let pendingPicEl = null;
+            if (Array.isArray(msg.elements)) {
+              for (const el of msg.elements) {
+                if (el && el.picElement) {
+                  hasPicElement = true;
+                  imagePath = await extractImagePath(el.picElement, msg, el);
+                  if (imagePath) {
+                    break;
+                  } else {
+                    pendingPicEl = el;
+                  }
                 }
               }
             }
-          }
 
-          if (isVerboseLog()) {
-            log(`Notify (${sourceTag}) [chatType=${chatType}, atMe=${isAtMe}] peer=${peerName}(${peerUid}) img=${imagePath ? 'yes' : (hasPicElement ? 'pending' : 'no')}: ${content}`);
-          } else {
-            log(`Notify (${sourceTag}) [chatType=${chatType}, atMe=${isAtMe}] peerUid=${peerUid} img=${imagePath ? 'yes' : (hasPicElement ? 'pending' : 'no')} len=${content.length}`);
-          }
+            if (isVerboseLog()) {
+              log(`Notify (${sourceTag}) [chatType=${chatType}, atMe=${isAtMe}] peer=${peerName}(${peerUid}) img=${imagePath ? 'yes' : (hasPicElement ? 'pending' : 'no')}: ${content}`);
+            } else {
+              log(`Notify (${sourceTag}) [chatType=${chatType}, atMe=${isAtMe}] peerUid=${peerUid} img=${imagePath ? 'yes' : (hasPicElement ? 'pending' : 'no')} len=${content.length}`);
+            }
 
-          // Register in awaitingAsyncImageMsgs BEFORE posting /notify so a fast download callback
-          // arriving right after our 1200ms timeout is never missed.
-          if (!imagePath && hasPicElement) {
-            setBounded(awaitingAsyncImageMsgs, msgIdStr, {
+            // Register in awaitingAsyncImageMsgs BEFORE posting /notify so a fast download callback
+            // arriving right after our 1200ms timeout is never missed.
+            if (!imagePath && hasPicElement) {
+              setBounded(awaitingAsyncImageMsgs, msgIdStr, {
+                chatType: chatType,
+                peerUid: peerUid,
+                peerName: peerName,
+                senderUid: String(msg.senderUid || ''),
+                senderName: senderName,
+                avatarPath: String(avatarPath || ''),
+                ts: Date.now()
+              }, 60);
+            }
+
+            setBounded(lastKernelNotifyAtByPeer, peerUid, Date.now(), 500);
+
+            postToTray('/notify', {
+              msgId: msgIdStr,
               chatType: chatType,
               peerUid: peerUid,
               peerName: peerName,
               senderUid: String(msg.senderUid || ''),
               senderName: senderName,
+              content: isAtMe && !content.startsWith('[有人@我]') ? `[有人@我] ${content}` : content,
               avatarPath: String(avatarPath || ''),
-              ts: Date.now()
-            }, 60);
-          }
+              imagePath: String(imagePath || ''),
+              isImageUpdate: false,
+              hasImage: hasPicElement
+            });
 
-          postToTray('/notify', {
-            msgId: msgIdStr,
-            chatType: chatType,
-            peerUid: peerUid,
-            peerName: peerName,
-            senderUid: String(msg.senderUid || ''),
-            senderName: senderName,
-            content: isAtMe && !content.startsWith('[有人@我]') ? `[有人@我] ${content}` : content,
-            avatarPath: String(avatarPath || ''),
-            imagePath: String(imagePath || ''),
-            isImageUpdate: false,
-            hasImage: hasPicElement
-          });
-
-          // Fallback background watcher only if event-driven callback didn't fire yet
-          if (!imagePath && pendingPicEl && pendingPicEl.picElement) {
-            const targetPicEl = pendingPicEl.picElement;
-            let checkCount = 0;
-            const timer = setInterval(() => {
-              checkCount++;
-              if (!awaitingAsyncImageMsgs.has(msgIdStr)) {
-                clearInterval(timer);
-                return;
-              }
-              try {
-                const asyncPath = findValidLocalPath(targetPicEl) || getCachedMediaPath(msgIdStr);
-                if (asyncPath) {
+            // Fallback background watcher only if event-driven callback didn't fire yet
+            if (!imagePath && pendingPicEl && pendingPicEl.picElement) {
+              const targetPicEl = pendingPicEl.picElement;
+              let checkCount = 0;
+              const timer = setInterval(() => {
+                checkCount++;
+                if (!awaitingAsyncImageMsgs.has(msgIdStr)) {
                   clearInterval(timer);
-                  const meta = awaitingAsyncImageMsgs.get(msgIdStr);
-                  awaitingAsyncImageMsgs.delete(msgIdStr);
-                  if (meta && Date.now() - meta.ts <= 12000) {
-                    log(`Async image ready (poll) for msgId=${msgIdStr}`);
-                    postToTray('/notify', {
-                      msgId: msgIdStr,
-                      chatType: meta.chatType,
-                      peerUid: meta.peerUid,
-                      peerName: meta.peerName,
-                      senderUid: meta.senderUid,
-                      senderName: meta.senderName,
-                      content: '',
-                      avatarPath: meta.avatarPath,
-                      imagePath: asyncPath,
-                      isImageUpdate: true,
-                      hasImage: true
-                    });
-                  }
                   return;
                 }
-              } catch (e) {}
-              if (checkCount >= 16) {
-                clearInterval(timer);
-                awaitingAsyncImageMsgs.delete(msgIdStr);
-              }
-            }, 500);
+                try {
+                  const asyncPath = findValidLocalPath(targetPicEl) || getCachedMediaPath(msgIdStr);
+                  if (asyncPath) {
+                    clearInterval(timer);
+                    const meta = awaitingAsyncImageMsgs.get(msgIdStr);
+                    awaitingAsyncImageMsgs.delete(msgIdStr);
+                    if (meta && Date.now() - meta.ts <= 12000) {
+                      log(`Async image ready (poll) for msgId=${msgIdStr}`);
+                      postToTray('/notify', {
+                        msgId: msgIdStr,
+                        chatType: meta.chatType,
+                        peerUid: meta.peerUid,
+                        peerName: meta.peerName,
+                        senderUid: meta.senderUid,
+                        senderName: meta.senderName,
+                        content: '',
+                        avatarPath: meta.avatarPath,
+                        imagePath: asyncPath,
+                        isImageUpdate: true,
+                        hasImage: true
+                      });
+                    }
+                    return;
+                  }
+                } catch (e) {}
+                if (checkCount >= 16) {
+                  clearInterval(timer);
+                  awaitingAsyncImageMsgs.delete(msgIdStr);
+                }
+              }, 500);
+            }
+          } finally {
+            inFlightMsgIds.delete(msgIdStr);
+            const rem = (inFlightNotifyPeers.get(peerUid) || 1) - 1;
+            if (rem <= 0) inFlightNotifyPeers.delete(peerUid);
+            else inFlightNotifyPeers.set(peerUid, rem);
           }
         } catch (err) {
           log('Error handling msg item:', err.message);
@@ -853,13 +875,13 @@
 
         const cType = Number(c.chatType || 0);
         const shield = Number(c.shieldFlag || 0);
+        // NOTE: In NTQQ, shieldFlag === 1 can mean "normal receive & notify" (same enum as cmdUinMsgMask),
+        // so ONLY shield > 1 (or explicit isMsgDisturb / notDisturb / notifiedType === 2) indicates DND!
         if (c.isMsgDisturb === true || c.notDisturb === true || Number(c.notifiedType) === 2) {
           dndPeerMap.set(uid, true);
-        } else if (cType === 2 && shield > 1) {
+        } else if (shield > 1) {
           dndPeerMap.set(uid, true);
-        } else if (cType === 1 && shield >= 1) {
-          dndPeerMap.set(uid, true);
-        } else if (c.isMsgDisturb === false || (cType === 2 && shield === 1) || (cType === 1 && shield === 0)) {
+        } else if (c.isMsgDisturb === false || shield === 1 || (cType === 1 && shield === 0)) {
           // Always update to false so un-muting a chat takes effect immediately
           dndPeerMap.set(uid, false);
         }
@@ -1150,7 +1172,17 @@
     }
 
     function parseNtqqToastXml(xml) {
-      const out = { launchUrl: '', peerUid: '', peerUin: '', peerName: '', chatType: 0, fuin: '' };
+      const out = {
+        launchUrl: '',
+        peerUid: '',
+        peerUin: '',
+        peerName: '',
+        chatType: 0,
+        fuin: '',
+        xmlTitle: '',
+        xmlBody: '',
+        xmlAvatarPath: ''
+      };
       if (!xml || typeof xml !== 'string') return out;
       try {
         const mLaunch = xml.match(/launch\s*=\s*"([^"]+)"/i) || xml.match(/launch\s*=\s*'([^']+)'/i);
@@ -1172,6 +1204,20 @@
               else if (k === 'fuin') out.fuin = v;
             }
           }
+        }
+
+        const textMatches = xml.match(/<text[^>]*>([\s\S]*?)<\/text>/gi);
+        if (textMatches && textMatches.length > 0) {
+          const stripTag = (s) => decodeXmlEntities(String(s || '').replace(/^<text[^>]*>/i, '').replace(/<\/text>$/i, '')).trim();
+          out.xmlTitle = stripTag(textMatches[0]);
+          if (textMatches.length > 1) {
+            out.xmlBody = stripTag(textMatches[1]);
+          }
+        }
+
+        const mImg = xml.match(/<image[^>]*src\s*=\s*"([^"]+)"/i) || xml.match(/<image[^>]*src\s*=\s*'([^']+)'/i);
+        if (mImg && mImg[1]) {
+          out.xmlAvatarPath = decodeXmlEntities(mImg[1]).trim();
         }
       } catch (e) {}
       return out;
@@ -1202,24 +1248,76 @@
 
         const exactPeerUid = parsed.peerUid || '';
         const peerUid = exactPeerUid || (recentMsg ? recentMsg.peerUid : '');
-        const peerName = parsed.peerName || (recentMsg ? recentMsg.peerName : '');
+        const peerName = parsed.xmlTitle || parsed.peerName || (recentMsg ? recentMsg.peerName : '');
 
         if (parsed.fuin && !selfUin) selfUin = parsed.fuin;
         if (peerUid && parsed.peerUin) setBounded(peerUinCache, peerUid, parsed.peerUin, 2000);
-        if (peerUid && parsed.peerName && !contactNameCache.has(peerUid)) {
-          setBounded(contactNameCache, peerUid, parsed.peerName, 2000);
+        if (peerUid && peerName && !contactNameCache.has(peerUid)) {
+          setBounded(contactNameCache, peerUid, peerName, 2000);
+        }
+        if (peerUid && parsed.xmlAvatarPath && !avatarPathCache.has(peerUid)) {
+          setBounded(avatarPathCache, peerUid, parsed.xmlAvatarPath, 2000);
         }
         if (peerUid && parsed.launchUrl) {
           setBounded(launchUrlCache, peerUid, parsed.launchUrl, 200);
         }
 
-        // If NTQQ itself chose to raise a native notification for a group, that proves
-        // the group is NOT DND — immediately mark non-DND and flush any buffered unopened-chat messages!
-        if (exactPeerUid && parsed.chatType === 2) {
+        // NTQQ itself raising a native notification for exactPeerUid is authoritative proof
+        // that this friend or group is NOT muted — clear any stale/false DND flag immediately!
+        if (exactPeerUid) {
           if (dndPeerMap.get(exactPeerUid) !== false) {
             dndPeerMap.set(exactPeerUid, false);
           }
-          flushUnknownGroupMsgs(exactPeerUid, 'NativeNotifConfirm');
+          if (parsed.chatType === 2) {
+            flushUnknownGroupMsgs(exactPeerUid, 'NativeNotifConfirm');
+          }
+
+          // Safety net: if Kernel onRecvMsg/onRecvActiveMsg ever missed a message (unopened chat,
+          // special element type, or race), forward it directly from NTQQ's own native toastXml!
+          const fallbackBodyRaw = parsed.xmlBody || String((n && n.body) || '').trim();
+          const cType = parsed.chatType || 1;
+          if (fallbackBodyRaw && (cType === 1 || cType === 2 || cType === 100)) {
+            const capturedAt = now;
+            setTimeout(() => {
+              try {
+                if ((inFlightNotifyPeers.get(exactPeerUid) || 0) > 0) {
+                  return;
+                }
+                const lastAt = lastKernelNotifyAtByPeer.get(exactPeerUid) || 0;
+                if (lastAt >= capturedAt - 1200) {
+                  return;
+                }
+                let pName = parsed.xmlTitle || parsed.peerName || contactNameCache.get(exactPeerUid) || (cType === 2 ? exactPeerUid : 'QQ好友');
+                let sName = pName;
+                let bodyText = fallbackBodyRaw;
+                if (cType === 2) {
+                  const mSender = bodyText.match(/^([^：:\r\n]{1,32})[：:]\s*([\s\S]+)$/);
+                  if (mSender) {
+                    sName = mSender[1].trim();
+                    bodyText = mSender[2].trim();
+                  } else {
+                    sName = '';
+                  }
+                }
+                if (!bodyText) return;
+                setBounded(lastKernelNotifyAtByPeer, exactPeerUid, Date.now(), 500);
+                log(`Notify (NativeFallback) [chatType=${cType}] peerUid=${exactPeerUid} len=${bodyText.length}`);
+                postToTray('/notify', {
+                  msgId: `native_${exactPeerUid}_${capturedAt}`,
+                  chatType: cType,
+                  peerUid: exactPeerUid,
+                  peerName: pName,
+                  senderUid: '',
+                  senderName: sName,
+                  content: bodyText,
+                  avatarPath: String(parsed.xmlAvatarPath || avatarPathCache.get(exactPeerUid) || ''),
+                  imagePath: '',
+                  isImageUpdate: false,
+                  hasImage: false
+                });
+              } catch (e) {}
+            }, 350);
+          }
         }
 
         const record = {
@@ -1229,8 +1327,8 @@
           peerName: peerName,
           launchUrl: parsed.launchUrl || '',
           assocAt: exactPeerUid ? now : (recentMsg ? recentMsg.at : 0),
-          title: String((n && n.title) || ''),
-          body: String((n && n.body) || ''),
+          title: parsed.xmlTitle || String((n && n.title) || ''),
+          body: parsed.xmlBody || String((n && n.body) || ''),
           tag: String((n && n.tag) || ''),
           clickListeners: (n && typeof n.listenerCount === 'function') ? n.listenerCount('click') : -1,
           ref: n
@@ -1348,7 +1446,7 @@
           const origShow = electron.Notification.prototype.show;
           electron.Notification.prototype.show = function (...args) {
             captureNativeNotification(this);
-            if (Date.now() - lastTrayAliveMs < 8000 && getConfigValue('Enabled', true, false) !== false) {
+            if (Date.now() - lastTrayAliveMs < 15000 && getConfigValue('Enabled', true, false) !== false) {
               return;
             }
             return origShow.apply(this, args);
@@ -1492,6 +1590,7 @@
         };
 
         if (nativeClicked) {
+          log(`openChat via nativeClick -> peerUid=${item && item.peerUid}`);
           ensureQQWindow(550);
           return;
         }
@@ -1501,6 +1600,7 @@
         const protocolUrl = buildNtqqOpenChatUrl(item);
         if (protocolUrl && electron && electron.shell && typeof electron.shell.openExternal === 'function') {
           try {
+            log(`openChat via ntqq-notification protocol -> peerUid=${item && item.peerUid}`);
             electron.shell.openExternal(protocolUrl);
             ensureQQWindow(650);
             return;
@@ -1512,6 +1612,7 @@
         if (electron && electron.BrowserWindow && typeof electron.BrowserWindow.getAllWindows === 'function') {
           const win = pickQQMainWindow(electron);
           if (win) {
+            log(`openChat via mainWindow fallback -> peerUid=${item && item.peerUid}`);
             showMainWindow(win);
             repaintQQWindows(electron, win);
             setTimeout(() => { try { repaintQQWindows(electron, win); } catch (e) {} }, 450);
@@ -1627,6 +1728,15 @@
               const data = JSON.parse(raw);
               if (data && Array.isArray(data.replies) && data.replies.length > 0) {
                 for (const item of data.replies) {
+                  const cmdId = item && item.id ? String(item.id) : '';
+                  if (cmdId) {
+                    if (processedCmdIds.has(cmdId)) continue;
+                    processedCmdIds.add(cmdId);
+                    if (processedCmdIds.size > 300) {
+                      const firstId = processedCmdIds.values().next().value;
+                      processedCmdIds.delete(firstId);
+                    }
+                  }
                   if (item.action === 'openChat') {
                     handleOpenChat(item);
                   } else {

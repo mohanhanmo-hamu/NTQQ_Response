@@ -7,6 +7,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -49,7 +50,7 @@ namespace QQToastSetup
                 }
             }
             catch { }
-            return "1.3.0";
+            return "1.3.1";
         }
 
         private static bool IsSystemDarkMode()
@@ -479,6 +480,62 @@ namespace QQToastSetup
             }
         }
 
+        private static bool IsProcessElevated()
+        {
+            try
+            {
+                using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                {
+                    return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static void LaunchAsStandardUser(string fileName, string workingDir)
+        {
+            if (IsProcessElevated())
+            {
+                try
+                {
+                    Type swType = Type.GetTypeFromCLSID(new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39"));
+                    object sw = Activator.CreateInstance(swType);
+                    object[] findArgs = new object[] { Type.Missing, Type.Missing, 8, 0, 1 };
+                    ParameterModifier pm = new ParameterModifier(5);
+                    pm[3] = true;
+                    object browser = swType.InvokeMember(
+                        "FindWindowSW",
+                        BindingFlags.InvokeMethod,
+                        null,
+                        sw,
+                        findArgs,
+                        new ParameterModifier[] { pm },
+                        null,
+                        null);
+                    if (browser != null)
+                    {
+                        object doc = browser.GetType().InvokeMember("Document", BindingFlags.GetProperty, null, browser, null);
+                        object app = doc.GetType().InvokeMember("Application", BindingFlags.GetProperty, null, doc, null);
+                        app.GetType().InvokeMember(
+                            "ShellExecute",
+                            BindingFlags.InvokeMethod,
+                            null,
+                            app,
+                            new object[] { fileName, "", workingDir ?? "", "open", 1 });
+                        return;
+                    }
+                }
+                catch { }
+            }
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = fileName,
+                WorkingDirectory = workingDir,
+                UseShellExecute = true
+            });
+        }
+
         private static void KillQQProcesses()
         {
             foreach (var p in Process.GetProcessesByName("QQ"))
@@ -619,22 +676,12 @@ namespace QQToastSetup
                 Application.DoEvents();
                 ClearExitFlag(installDir);
 
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = trayExePath,
-                    WorkingDirectory = installDir,
-                    UseShellExecute = true
-                });
+                LaunchAsStandardUser(trayExePath, installDir);
 
                 string qqExe = Path.Combine(qqRoot, "QQ.exe");
                 if (_chkRestartQQ.Checked && File.Exists(qqExe))
                 {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = qqExe,
-                        WorkingDirectory = qqRoot,
-                        UseShellExecute = true
-                    });
+                    LaunchAsStandardUser(qqExe, qqRoot);
                 }
 
                 _statusLabel.Text = "✅ 安装完成！左键点击右下角托盘图标即可打开控制中心。";

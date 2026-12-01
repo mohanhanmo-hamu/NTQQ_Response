@@ -52,6 +52,8 @@ namespace QQToastTray
 
         private volatile bool _swallowNextReturnKeyUp = false;
         private volatile bool _disposed = false;
+        private int _invokingSend = 0;
+        private int _lastSendInvokeTick = 0;
 
         public bool IsUserTypingInToast
         {
@@ -509,6 +511,10 @@ namespace QQToastTray
 
         private void InvokeToastSendButton()
         {
+            int nowTick = Environment.TickCount;
+            if (unchecked(nowTick - _lastSendInvokeTick) < 600) return;
+            if (Interlocked.CompareExchange(ref _invokingSend, 1, 0) != 0) return;
+
             try
             {
                 AutomationElement edit;
@@ -565,6 +571,7 @@ namespace QQToastTray
                     var invoker = invokeObj as InvokePattern;
                     if (invoker != null)
                     {
+                        _lastSendInvokeTick = Environment.TickCount;
                         invoker.Invoke();
                         ClearFocusCache();
                         return;
@@ -574,6 +581,10 @@ namespace QQToastTray
             catch (Exception ex)
             {
                 _logger.Write("InvokeToastSendButton notice: " + ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _invokingSend, 0);
             }
         }
 
