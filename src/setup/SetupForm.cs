@@ -49,7 +49,7 @@ namespace QQToastSetup
                 }
             }
             catch { }
-            return "1.2.0";
+            return "1.3.0";
         }
 
         private static bool IsSystemDarkMode()
@@ -369,6 +369,7 @@ namespace QQToastSetup
             if (!cfg.ContainsKey("MaxHistoryLines")) cfg["MaxHistoryLines"] = 3;
             if (!cfg.ContainsKey("MaxCharsPerLine")) cfg["MaxCharsPerLine"] = 50;
             if (!cfg.ContainsKey("LocalPort")) cfg["LocalPort"] = 39876;
+            if (!cfg.ContainsKey("EnterSendMode")) cfg["EnterSendMode"] = "Enter";
             if (!cfg.ContainsKey("AuthToken") || string.IsNullOrEmpty(Convert.ToString(cfg["AuthToken"])))
             {
                 cfg["AuthToken"] = GenerateToken();

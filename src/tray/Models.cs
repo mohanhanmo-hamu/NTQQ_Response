@@ -31,7 +31,7 @@ namespace QQToastTray
                         return v.Major + "." + v.Minor + "." + v.Build;
                 }
                 catch { }
-                return "1.2.0";
+                return "1.3.0";
             }
         }
     }
@@ -49,6 +49,7 @@ namespace QQToastTray
         public int MaxCharsPerLine { get; set; }
         public int LocalPort { get; set; }
         public string AuthToken { get; set; }
+        public string EnterSendMode { get; set; } // "Enter" (Enter发送/Shift+Enter换行) or "CtrlEnter" (Ctrl+Enter发送/Enter换行)
 
         public AppConfig()
         {
@@ -63,6 +64,7 @@ namespace QQToastTray
             MaxCharsPerLine = 50;
             LocalPort = 39876;
             AuthToken = "";
+            EnterSendMode = "Enter";
         }
     }
 
@@ -78,6 +80,7 @@ namespace QQToastTray
         public string avatarPath { get; set; }
         public string imagePath { get; set; }
         public bool isImageUpdate { get; set; }
+        public bool hasImage { get; set; }
     }
 
     public class ReplyCommand
@@ -103,6 +106,10 @@ namespace QQToastTray
         public string PeerName;
         public string AvatarPath;
         public string ImagePath;
+        public string ImageMsgId;
+        public string PendingImageMsgId;
+        public DateTime PendingImageSince = DateTime.MinValue;
+        public string LatestMsgId;
         public List<string> Lines = new List<string>();
         public DateTime LastUpdated = DateTime.Now;
     }

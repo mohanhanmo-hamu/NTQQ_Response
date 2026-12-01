@@ -33,6 +33,7 @@ namespace QQToastTray
 
         private FluentSegmentedControl _segLines;
         private FluentSegmentedControl _segChars;
+        private FluentSegmentedControl _segEnterMode;
 
         private FluentCard _switchesCard;
         private FluentCard _stackCard;
@@ -261,7 +262,7 @@ namespace QQToastTray
             // --- Stacking & Limits Card ---
             _stackCard = new FluentCard(_palette)
             {
-                Size = new Size(cardW, 92)
+                Size = new Size(cardW, 130)
             };
 
             var lblLines = new Label
@@ -301,6 +302,25 @@ namespace QQToastTray
             };
             _segChars.SelectedIndexChanged += (s, e) => _app.SetMaxCharsPerLine(_charOptions[_segChars.SelectedIndex]);
             _stackCard.Controls.Add(_segChars);
+
+            var lblEnterMode = new Label
+            {
+                Text = "回车发送方式",
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular),
+                ForeColor = _palette.TextSecondary,
+                BackColor = _palette.CardBg,
+                AutoSize = true,
+                Location = new Point(12, 93)
+            };
+            _stackCard.Controls.Add(lblEnterMode);
+
+            _segEnterMode = new FluentSegmentedControl(_palette, new[] { "Enter 发送", "Ctrl+Enter 发送" }, 0)
+            {
+                Location = new Point(128, 89),
+                Size = new Size(cardW - 140, 28)
+            };
+            _segEnterMode.SelectedIndexChanged += (s, e) => _app.SetEnterSendMode(_segEnterMode.SelectedIndex == 1 ? "CtrlEnter" : "Enter");
+            _stackCard.Controls.Add(_segEnterMode);
             Controls.Add(_stackCard);
 
             // --- Footer Quick Actions ---
@@ -460,6 +480,7 @@ namespace QQToastTray
             if (cfg.MaxCharsPerLine <= 30) charIdx = 0;
             else if (cfg.MaxCharsPerLine >= 80) charIdx = 2;
             _segChars.SetSelectedSilent(charIdx);
+            _segEnterMode.SetSelectedSilent(string.Equals(cfg.EnterSendMode, "CtrlEnter", StringComparison.OrdinalIgnoreCase) ? 1 : 0);
 
             RelayoutVertical();
             PositionNearTaskbar();
@@ -475,7 +496,7 @@ namespace QQToastTray
 
         private void PositionNearTaskbar()
         {
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
             int x = wa.Right - Width - 12;
             int y = wa.Bottom - Height - 12;
             if (x < wa.Left + 8) x = wa.Left + 8;

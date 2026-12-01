@@ -65,9 +65,26 @@ namespace QQToastTray
 
         private string _activeBannerSessionKey = null;
         private string _activeBannerImagePath = null;
+        private long _activeBannerGeneration = 0;
+        private DateTime _lastToastShownUtc = DateTime.MinValue;
         private string _latestOtherSessionAlert = "";
         private uint _sequenceNumber = 1;
         private int _cacheCleanupCounter = 0;
+        private Func<bool> _isUserTypingChecker;
+
+        public bool HasActiveOrRecentToast
+        {
+            get
+            {
+                if (_activeBannerSessionKey != null) return true;
+                return (DateTime.UtcNow - _lastToastShownUtc).TotalMinutes < 10;
+            }
+        }
+
+        public void SetUserTypingChecker(Func<bool> checker)
+        {
+            _isUserTypingChecker = checker;
+        }
 
         private class ActivatorClassFactory : IClassFactory
         {
@@ -336,21 +353,63 @@ namespace QQToastTray
             });
         }
 
+        private static string SniffImageExtension(string filePath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return "";
+                byte[] header = new byte[12];
+                int read;
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length < 4) return "";
+                    read = fs.Read(header, 0, header.Length);
+                }
+                if (read < 4) return "";
+
+                // JPEG: FF D8 FF
+                if (header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF) return ".jpg";
+                // PNG: 89 50 4E 47
+                if (header[0] == 0x89 && header[1] == 0x50 && header[2] == 0x4E && header[3] == 0x47) return ".png";
+                // GIF: 47 49 46 38
+                if (header[0] == 0x47 && header[1] == 0x49 && header[2] == 0x46 && header[3] == 0x38) return ".gif";
+                // BMP: 42 4D
+                if (header[0] == 0x42 && header[1] == 0x4D) return ".bmp";
+                // WEBP: RIFF....WEBP
+                if (read >= 12 &&
+                    header[0] == 0x52 && header[1] == 0x49 && header[2] == 0x46 && header[3] == 0x46 &&
+                    header[8] == 0x57 && header[9] == 0x45 && header[10] == 0x42 && header[11] == 0x50)
+                {
+                    return ".webp";
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static bool IsValidImageFile(string filePath)
+        {
+            return !string.IsNullOrEmpty(SniffImageExtension(filePath));
+        }
+
         private string PrepareAvatarUri(string rawAvatarPath)
         {
             if (string.IsNullOrEmpty(rawAvatarPath) || !File.Exists(rawAvatarPath)) return "";
             try
             {
+                string sniffedExt = SniffImageExtension(rawAvatarPath);
+                if (string.IsNullOrEmpty(sniffedExt)) return "";
+
                 string avatarFile = rawAvatarPath;
                 if (string.IsNullOrEmpty(Path.GetExtension(avatarFile)))
                 {
                     string cacheDir = GetCacheDir();
-                    string cachedJpg = Path.Combine(cacheDir, Path.GetFileName(avatarFile) + ".jpg");
-                    if (!File.Exists(cachedJpg))
+                    string cachedFile = Path.Combine(cacheDir, Path.GetFileName(avatarFile) + sniffedExt);
+                    if (!File.Exists(cachedFile))
                     {
-                        try { File.Copy(avatarFile, cachedJpg, false); } catch { }
+                        try { File.Copy(avatarFile, cachedFile, false); } catch { }
                     }
-                    if (File.Exists(cachedJpg)) avatarFile = cachedJpg;
+                    if (File.Exists(cachedFile)) avatarFile = cachedFile;
                 }
                 return new Uri(avatarFile).AbsoluteUri;
             }
@@ -361,18 +420,23 @@ namespace QQToastTray
         }
 
         // Fixed v1.1.1 bug: never overwrite a locked file currently read by Windows Toast host;
-        // include file length + unsigned hash in filename so updates write to a clean target.
+        // include file length + unsigned hash + real sniffed extension in filename so updates write cleanly.
         private string PrepareToastImageUri(string rawPath)
         {
             if (string.IsNullOrEmpty(rawPath) || !File.Exists(rawPath)) return "";
             try
             {
+                string sniffedExt = SniffImageExtension(rawPath);
+                if (string.IsNullOrEmpty(sniffedExt)) return "";
+
                 CleanupImageCachePeriodically();
                 string cacheDir = GetCacheDir();
                 string ext = Path.GetExtension(rawPath);
-                if (string.IsNullOrEmpty(ext)) ext = ".jpg";
+                if (string.IsNullOrEmpty(ext)) ext = sniffedExt;
 
                 FileInfo fi = new FileInfo(rawPath);
+                if (fi.Length <= 0) return "";
+
                 uint uhash = unchecked((uint)rawPath.GetHashCode());
                 string cachedImg = Path.Combine(cacheDir, "img_" + uhash.ToString("x8") + "_" + fi.Length + ext);
 
@@ -462,11 +526,34 @@ namespace QQToastTray
                         ConversationState c;
                         if (_conversations.TryGetValue(sessionKey, out c))
                         {
-                            if (!string.IsNullOrEmpty(msg.imagePath) && File.Exists(msg.imagePath))
+                            if (!string.IsNullOrEmpty(msg.imagePath) && IsValidImageFile(msg.imagePath))
                             {
+                                string updateMsgId = msg.msgId ?? "";
+                                bool matchesPending = !string.IsNullOrEmpty(c.PendingImageMsgId) &&
+                                                      string.Equals(c.PendingImageMsgId, updateMsgId, StringComparison.Ordinal) &&
+                                                      (DateTime.Now - c.PendingImageSince).TotalSeconds <= 15;
+                                bool matchesLatestWithoutImg = !string.IsNullOrEmpty(updateMsgId) &&
+                                                               string.Equals(c.LatestMsgId, updateMsgId, StringComparison.Ordinal) &&
+                                                               !string.Equals(c.ImageMsgId, updateMsgId, StringComparison.Ordinal);
+
+                                if (!matchesPending && !matchesLatestWithoutImg)
+                                {
+                                    // Drop stale or already-applied async image update so it never attaches to a later message
+                                    return;
+                                }
+
                                 c.ImagePath = msg.imagePath;
+                                c.ImageMsgId = updateMsgId;
+                                c.PendingImageMsgId = null;
+
                                 if (_activeBannerSessionKey == sessionKey)
                                 {
+                                    // Never recreate the banner if the user is actively typing in the Toast input box
+                                    if (_isUserTypingChecker != null && _isUserTypingChecker())
+                                    {
+                                        _logger.Write("Deferred async image refresh because user is actively typing in Toast.");
+                                        return;
+                                    }
                                     ShowBannerForConversation(sessionKey, c);
                                     _logger.Write("Refreshed active banner with async image.");
                                 }
@@ -485,6 +572,9 @@ namespace QQToastTray
                     ? (msg.senderName + ": " + cleanContent)
                     : ("▸ " + cleanContent);
 
+                bool hasValidImg = !string.IsNullOrEmpty(msg.imagePath) && IsValidImageFile(msg.imagePath);
+                string incomingMsgId = msg.msgId ?? "";
+
                 lock (_toastLock)
                 {
                     ConversationState conv;
@@ -496,7 +586,11 @@ namespace QQToastTray
                             PeerUid = msg.peerUid,
                             PeerName = title,
                             AvatarPath = msg.avatarPath,
-                            ImagePath = (!string.IsNullOrEmpty(msg.imagePath) && File.Exists(msg.imagePath)) ? msg.imagePath : null
+                            ImagePath = hasValidImg ? msg.imagePath : null,
+                            ImageMsgId = hasValidImg ? incomingMsgId : null,
+                            PendingImageMsgId = (!hasValidImg && msg.hasImage) ? incomingMsgId : null,
+                            PendingImageSince = (!hasValidImg && msg.hasImage) ? DateTime.Now : DateTime.MinValue,
+                            LatestMsgId = incomingMsgId
                         };
                         _conversations[sessionKey] = conv;
                     }
@@ -505,19 +599,41 @@ namespace QQToastTray
                         if (!string.IsNullOrEmpty(title) && title != "QQ好友" && title != "QQ 好友") conv.PeerName = title;
                         if (!string.IsNullOrEmpty(msg.avatarPath)) conv.AvatarPath = msg.avatarPath;
 
-                        if (!string.IsNullOrEmpty(msg.imagePath) && File.Exists(msg.imagePath))
-                        {
-                            conv.ImagePath = msg.imagePath;
-                        }
-                        else if (_activeBannerSessionKey != sessionKey)
-                        {
-                            conv.ImagePath = null;
-                        }
-
                         if ((DateTime.Now - conv.LastUpdated).TotalMinutes > 5)
                         {
                             conv.Lines.Clear();
-                            conv.ImagePath = (!string.IsNullOrEmpty(msg.imagePath) && File.Exists(msg.imagePath)) ? msg.imagePath : null;
+                            conv.ImagePath = null;
+                            conv.ImageMsgId = null;
+                            conv.PendingImageMsgId = null;
+                        }
+
+                        conv.LatestMsgId = incomingMsgId;
+
+                        if (hasValidImg)
+                        {
+                            conv.ImagePath = msg.imagePath;
+                            conv.ImageMsgId = incomingMsgId;
+                            conv.PendingImageMsgId = null;
+                        }
+                        else if (msg.hasImage)
+                        {
+                            conv.PendingImageMsgId = incomingMsgId;
+                            conv.PendingImageSince = DateTime.Now;
+                            if (_activeBannerSessionKey != sessionKey)
+                            {
+                                conv.ImagePath = null;
+                                conv.ImageMsgId = null;
+                            }
+                        }
+                        else
+                        {
+                            // Pure text message: clear any pending image expectation and clear stale image if banner not active
+                            conv.PendingImageMsgId = null;
+                            if (_activeBannerSessionKey != sessionKey)
+                            {
+                                conv.ImagePath = null;
+                                conv.ImageMsgId = null;
+                            }
                         }
                     }
 
@@ -531,6 +647,11 @@ namespace QQToastTray
                         {
                             if (conv.ImagePath != _activeBannerImagePath)
                             {
+                                // If user is typing in the Toast right now, update text in-place without wiping their input
+                                if (_isUserTypingChecker != null && _isUserTypingChecker())
+                                {
+                                    if (TryUpdateLiveBannerInPlace(conv)) return;
+                                }
                                 ShowBannerForConversation(sessionKey, conv);
                                 return;
                             }
@@ -596,8 +717,10 @@ namespace QQToastTray
         {
             try
             {
+                long gen = ++_activeBannerGeneration;
                 _activeBannerSessionKey = sessionKey;
                 _activeBannerImagePath = conv.ImagePath;
+                _lastToastShownUtc = DateTime.UtcNow;
                 _latestOtherSessionAlert = "";
                 _queuedSessionKeys.Remove(sessionKey);
 
@@ -616,6 +739,13 @@ namespace QQToastTray
                     }
                 }
 
+                string shortPeer = conv.PeerName ?? "";
+                if (shortPeer.Length > 10) shortPeer = shortPeer.Substring(0, 9) + "…";
+                bool ctrlEnterMode = string.Equals(_config.EnterSendMode, "CtrlEnter", StringComparison.OrdinalIgnoreCase);
+                string placeholder = ctrlEnterMode
+                    ? ("回复 " + shortPeer + " (Ctrl+Enter发送 / Enter换行)")
+                    : ("回复 " + shortPeer + " (Enter发送 / Shift+Enter换行)");
+
                 string token = Guid.NewGuid().ToString("N").Substring(0, 8);
                 string launchArgs = "action=toastClick&token=" + token + "&chatType=" + conv.ChatType + "&peerUid=" + Uri.EscapeDataString(conv.PeerUid ?? "");
                 string actionArgs = "action=reply&token=" + token + "&chatType=" + conv.ChatType + "&peerUid=" + Uri.EscapeDataString(conv.PeerUid ?? "");
@@ -631,7 +761,7 @@ namespace QQToastTray
                             "</binding>" +
                         "</visual>" +
                         "<actions>" +
-                            "<input id=\"replyText\" type=\"text\" placeHolderContent=\"直接回复 " + EscapeXml(conv.PeerName) + "...\" />" +
+                            "<input id=\"replyText\" type=\"text\" placeHolderContent=\"" + EscapeXml(placeholder) + "\" />" +
                             "<action content=\"发送\" arguments=\"" + EscapeXml(actionArgs) + "\" hint-inputId=\"replyText\" />" +
                         "</actions>" +
                     "</toast>";
@@ -645,8 +775,8 @@ namespace QQToastTray
                 toast.Data = BuildNotificationData(conv);
 
                 toast.Activated += OnToastActivated;
-                toast.Dismissed += (s, e) => OnBannerClosed(sessionKey);
-                toast.Failed += (s, e) => OnBannerClosed(sessionKey);
+                toast.Dismissed += (s, e) => OnBannerClosed(sessionKey, gen);
+                toast.Failed += (s, e) => OnBannerClosed(sessionKey, gen);
 
                 lock (_activeToasts)
                 {
@@ -662,12 +792,15 @@ namespace QQToastTray
             }
         }
 
-        private void OnBannerClosed(string closedSessionKey)
+        private void OnBannerClosed(string closedSessionKey, long closedGen)
         {
             PostToUi(() =>
             {
                 lock (_toastLock)
                 {
+                    // Ignore stale Dismissed/Failed events from a toast that was already replaced
+                    if (closedGen != _activeBannerGeneration) return;
+
                     if (_activeBannerSessionKey == closedSessionKey)
                     {
                         _activeBannerSessionKey = null;
@@ -678,6 +811,8 @@ namespace QQToastTray
                     if (_conversations.TryGetValue(closedSessionKey, out conv))
                     {
                         conv.ImagePath = null;
+                        conv.ImageMsgId = null;
+                        conv.PendingImageMsgId = null;
                     }
                     PopNextQueuedSessionIfAny();
                 }
@@ -815,7 +950,24 @@ namespace QQToastTray
                     return;
                 }
 
-                bool isToastClick = (action == "toastClick") || (string.IsNullOrWhiteSpace(replyText) && (action == "reply" || string.IsNullOrEmpty(action)));
+                bool isToastClick = (action == "toastClick") || string.IsNullOrEmpty(action);
+
+                // Clicking "发送" or hitting Enter with empty/whitespace input should never jump to QQ
+                if (!isToastClick && string.IsNullOrWhiteSpace(replyText))
+                {
+                    _logger.Write("Ignored empty quick reply submission via " + source);
+                    PostToUi(() =>
+                    {
+                        lock (_toastLock)
+                        {
+                            _activeBannerSessionKey = null;
+                            _activeBannerImagePath = null;
+                            _latestOtherSessionAlert = "";
+                            PopNextQueuedSessionIfAny();
+                        }
+                    });
+                    return;
+                }
 
                 if (isToastClick)
                 {

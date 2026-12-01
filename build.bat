@@ -73,6 +73,8 @@ echo [3/4] Compiling src\tray\*.cs -^> dist\QQToastTray.exe ...
     /r:"System.Windows.Forms.dll" ^
     /r:"System.Drawing.dll" ^
     /r:"System.Web.Extensions.dll" ^
+    /r:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationClient.dll" ^
+    /r:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationTypes.dll" ^
     /r:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.dll" ^
     /r:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.InteropServices.WindowsRuntime.dll" ^
     /r:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll" ^
@@ -86,6 +88,7 @@ echo [3/4] Compiling src\tray\*.cs -^> dist\QQToastTray.exe ...
     src\tray\ConfigStore.cs ^
     src\tray\BridgeDeployer.cs ^
     src\tray\LocalHttpServer.cs ^
+    src\tray\ToastInputKeyController.cs ^
     src\tray\ToastManager.cs ^
     src\tray\FluentControls.cs ^
     src\tray\TrayFlyoutForm.cs ^

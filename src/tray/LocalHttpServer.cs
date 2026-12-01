@@ -15,7 +15,7 @@ namespace QQToastTray
         private readonly BridgeTelemetry _telemetry;
         private readonly RotatingLogger _logger;
         private readonly Action<IncomingMessage> _onIncomingMessage;
-        private readonly Func<List<ReplyCommand>> _dequeuePendingReplies;
+        private readonly Func<int, List<ReplyCommand>> _dequeuePendingReplies;
 
         private TcpListener _tcpListener;
         private Thread _serverThread;
@@ -29,7 +29,7 @@ namespace QQToastTray
             BridgeTelemetry telemetry,
             RotatingLogger logger,
             Action<IncomingMessage> onIncomingMessage,
-            Func<List<ReplyCommand>> dequeuePendingReplies)
+            Func<int, List<ReplyCommand>> dequeuePendingReplies)
         {
             _config = config;
             _telemetry = telemetry;
@@ -206,8 +206,10 @@ namespace QQToastTray
                     }
                     else if (pathLower.StartsWith("/poll"))
                     {
-                        ParseTelemetryQuery(queryString);
-                        List<ReplyCommand> cmds = _dequeuePendingReplies != null ? _dequeuePendingReplies() : null;
+                        bool allowLongPoll = ParseTelemetryQuery(queryString);
+                        int waitMs = allowLongPoll ? 2000 : 0;
+                        List<ReplyCommand> cmds = _dequeuePendingReplies != null ? _dequeuePendingReplies(waitMs) : null;
+                        _telemetry.LastHeartbeat = DateTime.Now;
                         if (cmds != null && cmds.Count > 0)
                         {
                             responseJson = serializer.Serialize(new { ok = true, replies = cmds });
@@ -228,9 +230,10 @@ namespace QQToastTray
             }
         }
 
-        private void ParseTelemetryQuery(string queryString)
+        private bool ParseTelemetryQuery(string queryString)
         {
-            if (string.IsNullOrEmpty(queryString)) return;
+            bool wait = false;
+            if (string.IsNullOrEmpty(queryString)) return false;
             try
             {
                 string[] pairs = queryString.Split('&');
@@ -243,6 +246,7 @@ namespace QQToastTray
                     if (k == "qqVersion") _telemetry.RunningQQVersion = v;
                     else if (k == "loader") _telemetry.LoaderStatus = v;
                     else if (k == "bridgeVer") _telemetry.BridgeVersion = v;
+                    else if (k == "wait") wait = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
                     else if (k == "dndCount")
                     {
                         int n;
@@ -251,6 +255,7 @@ namespace QQToastTray
                 }
             }
             catch { }
+            return wait;
         }
 
         private static void WriteHttpResponse(NetworkStream stream, string status, string json)

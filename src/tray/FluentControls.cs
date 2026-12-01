@@ -404,8 +404,8 @@ namespace QQToastTray
                     Font useFont = selected ? boldFont : font;
                     Color fg = selected ? _palette.Accent : _palette.TextSecondary;
                     using (var tb = new SolidBrush(fg))
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     {
-                        var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                         g.DrawString(_labels[i], useFont, tb, segR, sf);
                     }
                 }
@@ -463,8 +463,8 @@ namespace QQToastTray
 
             using (var font = new Font("Microsoft YaHei UI", 8.6f, _primary ? FontStyle.Bold : FontStyle.Regular))
             using (var tb = new SolidBrush(textColor))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
-                var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                 g.DrawString(ButtonText, font, tb, r, sf);
             }
         }

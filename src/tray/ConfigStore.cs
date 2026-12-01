@@ -69,6 +69,18 @@ namespace QQToastTray
                     cfg.AuthToken = GenerateToken();
                     needsSave = true;
                 }
+                if (!string.Equals(cfg.EnterSendMode, "Enter", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(cfg.EnterSendMode, "CtrlEnter", StringComparison.OrdinalIgnoreCase))
+                {
+                    cfg.EnterSendMode = "Enter";
+                    needsSave = true;
+                }
+                else
+                {
+                    cfg.EnterSendMode = string.Equals(cfg.EnterSendMode, "CtrlEnter", StringComparison.OrdinalIgnoreCase)
+                        ? "CtrlEnter"
+                        : "Enter";
+                }
 
                 if (needsSave)
                 {

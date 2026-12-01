@@ -18,9 +18,12 @@ namespace QQToastTray
         private readonly BridgeDeployer _deployer;
         private readonly LocalHttpServer _httpServer;
         private readonly ToastManager _toastManager;
+        private readonly ToastInputKeyController _keyController;
 
         private readonly object _queueLock = new object();
         private readonly List<ReplyCommand> _pendingReplies = new List<ReplyCommand>();
+        private readonly AutoResetEvent _replySignal = new AutoResetEvent(false);
+        private readonly ManualResetEvent _shutdownSignal = new ManualResetEvent(false);
 
         private SynchronizationContext _uiContext;
         private NotifyIcon _trayIcon;
@@ -54,6 +57,9 @@ namespace QQToastTray
             _toastManager = new ToastManager(Config, Telemetry, _logger, EnqueueReply);
             _toastManager.RegisterComActivatorAndAumid();
 
+            _keyController = new ToastInputKeyController(Config, _logger, () => _toastManager.HasActiveOrRecentToast);
+            _toastManager.SetUserTypingChecker(() => _keyController != null && _keyController.IsUserTypingInToast);
+
             _httpServer = new LocalHttpServer(Config, Telemetry, _logger, OnIncomingMessage, DequeuePendingReplies);
 
             LatestReport = _deployer.InspectInstallation();
@@ -67,6 +73,7 @@ namespace QQToastTray
             _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             _toastManager.SetUiContext(_uiContext);
 
+            _keyController.Start();
             _httpServer.Start();
             RegisterExitSignalWatcher();
 
@@ -119,17 +126,40 @@ namespace QQToastTray
             {
                 _pendingReplies.Add(cmd);
             }
+            try { _replySignal.Set(); } catch { }
         }
 
-        private List<ReplyCommand> DequeuePendingReplies()
+        private List<ReplyCommand> DequeuePendingReplies(int waitMs)
         {
             lock (_queueLock)
             {
-                if (_pendingReplies.Count == 0) return null;
-                var list = new List<ReplyCommand>(_pendingReplies);
-                _pendingReplies.Clear();
-                return list;
+                if (_pendingReplies.Count > 0)
+                {
+                    var immediate = new List<ReplyCommand>(_pendingReplies);
+                    _pendingReplies.Clear();
+                    return immediate;
+                }
             }
+
+            if (waitMs > 0)
+            {
+                try
+                {
+                    WaitHandle.WaitAny(new WaitHandle[] { _replySignal, _shutdownSignal }, waitMs);
+                }
+                catch { }
+
+                lock (_queueLock)
+                {
+                    if (_pendingReplies.Count > 0)
+                    {
+                        var list = new List<ReplyCommand>(_pendingReplies);
+                        _pendingReplies.Clear();
+                        return list;
+                    }
+                }
+            }
+            return null;
         }
 
         // Leak-free GDI+ tray icon creation: clones from HICON and destroys native handle immediately.
@@ -330,6 +360,11 @@ namespace QQToastTray
         public void SetVerboseLog(bool val) { Config.VerboseLog = val; _configStore.Save(Config); }
         public void SetMaxHistoryLines(int lines) { Config.MaxHistoryLines = lines; _configStore.Save(Config); }
         public void SetMaxCharsPerLine(int chars) { Config.MaxCharsPerLine = chars; _configStore.Save(Config); }
+        public void SetEnterSendMode(string mode)
+        {
+            Config.EnterSendMode = string.Equals(mode, "CtrlEnter", StringComparison.OrdinalIgnoreCase) ? "CtrlEnter" : "Enter";
+            _configStore.Save(Config);
+        }
 
         public void SendPreviewToast()
         {
@@ -426,9 +461,13 @@ namespace QQToastTray
             try { if (_versionWatchTimer != null) { _versionWatchTimer.Stop(); _versionWatchTimer.Dispose(); } } catch { }
             try { if (_flyout != null && !_flyout.IsDisposed) { _flyout.Close(); _flyout.Dispose(); } } catch { }
 
+            try { _shutdownSignal.Set(); } catch { }
+            try { if (_keyController != null) _keyController.Dispose(); } catch { }
             _httpServer.Stop();
             _toastManager.Shutdown();
             ConfigStore.ApplyNativeQQNotificationSuppression(false);
+            try { _replySignal.Dispose(); } catch { }
+            try { _shutdownSignal.Dispose(); } catch { }
 
             if (_trayIcon != null)
             {
